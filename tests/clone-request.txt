@@ -1,0 +1,2 @@
+Arabic voice reference A/B and dialogue benchmark v1
+Reference material is supplied only through the MOSS_REFERENCE_BUNDLE secret.
