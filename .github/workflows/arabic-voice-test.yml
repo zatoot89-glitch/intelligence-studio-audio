@@ -1,0 +1,108 @@
+name: Audio Studio - Arabic reference voice test
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['tests/clone-request.txt']
+permissions:
+  contents: read
+concurrency:
+  group: arabic-reference-clone
+  cancel-in-progress: false
+jobs:
+  moss-reference:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      HF_HUB_DISABLE_TELEMETRY: '1'
+      OMP_NUM_THREADS: '4'
+      MKL_NUM_THREADS: '4'
+    steps:
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.12'
+      - name: Install tested MOSS CPU implementation
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y ffmpeg espeak-ng libsndfile1 time
+          git init "$RUNNER_TEMP/moss"
+          cd "$RUNNER_TEMP/moss"
+          git remote add origin https://github.com/OpenMOSS/MOSS-TTS-Nano.git
+          git fetch --depth 1 origin dc75ef90620157bc73cd2950614c79b4eba3ee01
+          git checkout --detach FETCH_HEAD
+          python -m pip install torch==2.7.0 torchaudio==2.7.0 --index-url https://download.pytorch.org/whl/cpu
+          grep -vi '^WeTextProcessing' requirements.txt > "$RUNNER_TEMP/moss-requirements.txt"
+          python -m pip install -r "$RUNNER_TEMP/moss-requirements.txt" huggingface_hub cryptography
+      - name: Prepare private voice reference
+        env:
+          REFERENCE_BUNDLE: ${{ secrets.MOSS_REFERENCE_BUNDLE }}
+        run: |
+          set -euo pipefail
+          umask 077
+          mkdir -p "$RUNNER_TEMP/voice-test/plain" "$RUNNER_TEMP/voice-test/encrypted"
+          python - <<'PY'
+          import os, base64, pathlib
+          root = pathlib.Path(os.environ['RUNNER_TEMP']) / 'voice-test'
+          value = os.environ.get('REFERENCE_BUNDLE', '').strip()
+          if not value:
+              raise SystemExit('Missing MOSS_REFERENCE_BUNDLE repository secret.')
+          payload = base64.b64decode(value, validate=True)
+          if len(payload) <= 32 or payload[32:36] != b'OggS':
+              raise SystemExit('Invalid reference bundle.')
+          (root/'reference.opus').write_bytes(payload[32:])
+          PY
+          ffmpeg -hide_banner -loglevel error -y -i "$RUNNER_TEMP/voice-test/reference.opus" -ac 1 -ar 24000 -c:a pcm_s16le "$RUNNER_TEMP/voice-test/reference.wav"
+      - name: Compare preset and cloned narration, then test dialogue
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/moss"
+          root="$RUNNER_TEMP/voice-test"
+          text='لم تكن الحكاية قد انتهت بعد. في تلك الليلة، أضاء الفانوس طريقا لم يره أحد.'
+          dialogue='انتظر، لا تفتح الباب الآن. هناك شيء أريد أن أخبرك به.'
+          common=(--execution-provider cpu --cpu-threads 4 --seed 42 --disable-wetext-processing)
+          /usr/bin/time -v -o "$root/plain/preset-timing.txt" python infer_onnx.py "${common[@]}" --text "$text" --output-audio-path "$root/plain/preset-arabic.wav"
+          /usr/bin/time -v -o "$root/plain/clone-timing.txt" python infer_onnx.py "${common[@]}" --prompt-audio-path "$root/reference.wav" --text "$text" --output-audio-path "$root/plain/clone-arabic.wav"
+          /usr/bin/time -v -o "$root/plain/dialogue-timing.txt" python infer_onnx.py "${common[@]}" --prompt-audio-path "$root/reference.wav" --text "$dialogue" --output-audio-path "$root/plain/clone-dialogue.wav"
+      - name: Validate and encrypt results before upload
+        env:
+          REFERENCE_BUNDLE: ${{ secrets.MOSS_REFERENCE_BUNDLE }}
+        run: |
+          set -euo pipefail
+          umask 077
+          python - <<'PY'
+          import os, base64, pathlib, json, wave, zipfile, io, subprocess, math
+          from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+          root = pathlib.Path(os.environ['RUNNER_TEMP']) / 'voice-test'
+          plain = root/'plain'
+          report = {}
+          for name in ('preset-arabic.wav', 'clone-arabic.wav', 'clone-dialogue.wav'):
+              p = plain/name
+              probe = json.loads(subprocess.check_output(['ffprobe','-v','error','-show_format','-show_streams','-of','json',str(p)], text=True))
+              s = next(x for x in probe['streams'] if x['codec_type']=='audio')
+              duration = float(probe['format']['duration'])
+              if not math.isfinite(duration) or duration <= 0:
+                  raise RuntimeError('Invalid generated audio duration')
+              subprocess.run(['ffmpeg','-v','error','-xerror','-i',str(p),'-f','null','-'],check=True)
+              report[name] = {'duration_seconds':duration,'sample_rate_hz':int(s['sample_rate']),'channels':s['channels']}
+          (plain/'report.json').write_text(json.dumps(report, indent=2))
+          archive = io.BytesIO()
+          with zipfile.ZipFile(archive, 'w', zipfile.ZIP_DEFLATED) as z:
+              for p in sorted(plain.iterdir()):
+                  if p.is_file(): z.write(p, p.name)
+          key = base64.b64decode(os.environ['REFERENCE_BUNDLE'], validate=True)[:32]
+          nonce = os.urandom(12)
+          encrypted = AESGCM(key).encrypt(nonce, archive.getvalue(), b'audio-studio-clone-v1')
+          (root/'encrypted'/'voice-test.aesgcm').write_bytes(nonce+encrypted)
+          print('All three audio files validated and encrypted.')
+          PY
+      - name: Upload encrypted comparison only
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: arabic-voice-test-encrypted
+          path: ${{ runner.temp }}/voice-test/encrypted/voice-test.aesgcm
+          retention-days: 3
+          if-no-files-found: error
+      - name: Clean up temporary reference and audio
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/voice-test"
