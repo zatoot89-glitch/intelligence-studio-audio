@@ -1,0 +1,106 @@
+name: Audio Studio - CPU TTS smoke test
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/tts-test.yml'
+permissions:
+  contents: read
+jobs:
+  tts:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        engine: [kokoro, moss-nano]
+    env:
+      SAMPLE_TEXT: 'The city never sleeps. Every character has a story. And tonight, those stories collide.'
+      OMP_NUM_THREADS: '4'
+      MKL_NUM_THREADS: '4'
+      HF_HUB_DISABLE_TELEMETRY: '1'
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Prepare system dependencies
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE/results"
+          sudo apt-get update -qq
+          sudo apt-get install -y espeak-ng libsndfile1 ffmpeg time
+          python -m pip install --upgrade pip
+      - name: Install Kokoro CPU
+        if: matrix.engine == 'kokoro'
+        run: |
+          python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install 'kokoro>=0.9.4,<1' soundfile
+      - name: Install MOSS Nano CPU
+        if: matrix.engine == 'moss-nano'
+        run: |
+          git clone --depth 1 https://github.com/OpenMOSS/MOSS-TTS-Nano.git "$RUNNER_TEMP/moss"
+          cd "$RUNNER_TEMP/moss"
+          git rev-parse HEAD | tee "$GITHUB_WORKSPACE/results/upstream-commit.txt"
+          python -m pip install torch==2.7.0 torchaudio==2.7.0 --index-url https://download.pytorch.org/whl/cpu
+          grep -vi '^WeTextProcessing' requirements.txt > "$RUNNER_TEMP/moss-requirements.txt"
+          python -m pip install -r "$RUNNER_TEMP/moss-requirements.txt" huggingface_hub
+      - name: Synthesize Kokoro English
+        if: matrix.engine == 'kokoro'
+        run: |
+          /usr/bin/time -v -o results/english-timing.txt python - <<'PY'
+          import os
+          import numpy as np
+          import soundfile as sf
+          from kokoro import KPipeline
+          pipeline = KPipeline(lang_code='a', device='cpu')
+          segments = [audio.detach().cpu().numpy() for _, _, audio in pipeline(os.environ['SAMPLE_TEXT'], voice='af_heart') if audio is not None]
+          if not segments:
+              raise RuntimeError('Kokoro returned no audio')
+          sf.write('results/english.wav', np.concatenate(segments), 24000)
+          PY
+      - name: Synthesize MOSS Nano English
+        if: matrix.engine == 'moss-nano'
+        run: |
+          cd "$RUNNER_TEMP/moss"
+          /usr/bin/time -v -o "$GITHUB_WORKSPACE/results/english-timing.txt" python infer_onnx.py \
+            --execution-provider cpu --cpu-threads 4 --seed 42 \
+            --disable-wetext-processing --text "$SAMPLE_TEXT" \
+            --output-audio-path "$GITHUB_WORKSPACE/results/english.wav"
+      - name: Synthesize MOSS Nano Arabic
+        if: matrix.engine == 'moss-nano'
+        run: |
+          cd "$RUNNER_TEMP/moss"
+          /usr/bin/time -v -o "$GITHUB_WORKSPACE/results/arabic-timing.txt" python infer_onnx.py \
+            --execution-provider cpu --cpu-threads 4 --seed 42 \
+            --disable-wetext-processing --text 'المدينة لا تنام. لكل شخصية قصة، والليلة تلتقي كل هذه القصص.' \
+            --output-audio-path "$GITHUB_WORKSPACE/results/arabic.wav"
+      - name: Validate generated audio and record metrics
+        if: always()
+        run: |
+          mkdir -p results
+          python -m pip freeze > results/packages.txt
+          python - <<'PY'
+          import json, pathlib, subprocess, math
+          root = pathlib.Path('results')
+          report = {}
+          for wav in sorted(root.glob('*.wav')):
+              probe = json.loads(subprocess.check_output(['ffprobe', '-v', 'error', '-show_format', '-show_streams', '-of', 'json', str(wav)], text=True))
+              stream = next(s for s in probe['streams'] if s['codec_type'] == 'audio')
+              duration = float(probe['format']['duration'])
+              if not math.isfinite(duration) or duration <= 0:
+                  raise RuntimeError(f'Invalid audio duration: {wav}')
+              subprocess.run(['ffmpeg', '-v', 'error', '-xerror', '-i', str(wav), '-f', 'null', '-'], check=True)
+              report[wav.name] = {'duration_seconds': duration, 'sample_rate_hz': int(stream['sample_rate']), 'channels': stream['channels'], 'bytes': wav.stat().st_size}
+          (root/'report.json').write_text(json.dumps(report, indent=2))
+          print(json.dumps(report, indent=2))
+          if 'english.wav' not in report:
+              raise RuntimeError('English smoke test failed: missing audio')
+          PY
+          echo '### Audio metrics' >> "$GITHUB_STEP_SUMMARY"
+          cat results/report.json >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: audio-studio-${{ matrix.engine }}
+          path: results/
+          retention-days: 3
