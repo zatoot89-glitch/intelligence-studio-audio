@@ -1,0 +1,171 @@
+name: Audio Studio 0.2 - English production and SILMA Arabic research
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/audio-studio-02.yml', 'audio_studio/**', 'examples/platform-nine.json']
+permissions:
+  contents: read
+concurrency:
+  group: audio-studio-02
+  cancel-in-progress: false
+env:
+  HF_HUB_DISABLE_TELEMETRY: '1'
+  OMP_NUM_THREADS: '4'
+  MKL_NUM_THREADS: '4'
+jobs:
+  english-production:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.12'
+      - name: Install approved Kokoro CPU engine
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y espeak-ng libsndfile1 ffmpeg time
+          python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install kokoro==0.9.4 soundfile scipy
+      - name: Render original five-line scene
+        run: |
+          python -m py_compile audio_studio/render.py
+          python -m pip freeze > "$RUNNER_TEMP/english-packages.txt"
+          mkdir -p english-output
+          python - <<'PY'
+          import numpy as np
+          import soundfile as sf
+          # Original synthetic ambience for this engineering test only.
+          rng=np.random.default_rng(42)
+          sr=48000
+          t=np.arange(12*sr)/sr
+          wind=rng.normal(0,1,len(t)).astype(np.float32)
+          from scipy.signal import sosfilt, butter
+          wind=sosfilt(butter(2,[60,350],btype="bandpass",fs=sr,output="sos"),wind)
+          sound=0.22*wind+0.12*np.sin(2*np.pi*54*t)+0.05*np.sin(2*np.pi*108*t)
+          sf.write("english-output/ambient-test.wav",sound,sr)
+          PY
+          /usr/bin/time -v -o english-output/timing.txt python audio_studio/render.py examples/platform-nine.json english-output --ambience english-output/ambient-test.wav
+          cp "$RUNNER_TEMP/english-packages.txt" english-output/packages.txt
+      - name: Verify scene timeline and rendered audio
+        run: |
+          python - <<'PY'
+          import json,pathlib,numpy as np,soundfile as sf
+          root=pathlib.Path("english-output")
+          manifest=json.loads((root/"timeline.json").read_text())
+          assert len(manifest["lines"])==5
+          assert len(set(x["character"] for x in manifest["lines"]))==3
+          assert len(set(x["voice"] for x in manifest["lines"]))==3
+          assert [x["voice"] for x in manifest["lines"] if x["character"]=="mara"]==["af_bella","af_bella"]
+          audio,sr=sf.read(root/"master.wav")
+          assert sr==48000 and np.isfinite(audio).all() and len(audio)>0
+          assert abs(len(audio)/sr-manifest["duration_seconds"])<1/sr
+          prev=0
+          for line in manifest["lines"]:
+              assert line["start_seconds"]>=prev-1e-7 and line["end_seconds"]>line["start_seconds"]
+              clip,rate=sf.read(root/line["audio"])
+              assert rate==sr and abs(len(clip)/sr-line["duration_seconds"])<1/sr
+              prev=line["end_seconds"]
+          cues=json.loads((root/"mouth-cues.json").read_text())
+          assert len(cues["tracks"])==5 and cues["method"]=="rms_envelope_not_visemes"
+          assert (root/"subtitles.srt").stat().st_size>0
+          print("Validated 3 consistent preset voice identities, 5 clips, timeline, subtitles, mouth cues, master.")
+          PY
+          ffmpeg -v error -xerror -i english-output/master.wav -f null -
+          ffmpeg -hide_banner -loglevel error -y -i english-output/master.wav -c:a libmp3lame -b:a 192k english-output/master.mp3
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: audio-studio-02-english
+          path: english-output/
+          if-no-files-found: error
+          retention-days: 3
+  silma-arabic-research:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.11'
+      - name: Install SILMA CPU research environment
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y ffmpeg libsndfile1 time libgomp1
+          python -m pip install torch==2.7.0 torchaudio==2.7.0 torchvision==0.22.0 --index-url https://download.pytorch.org/whl/cpu
+          printf '%s\n' 'torch==2.7.0' 'torchaudio==2.7.0' 'torchvision==0.22.0' 'torchcodec==0.5' 'transformers==4.55.4' 'numpy==1.26.4' > "$RUNNER_TEMP/silma-constraints.txt"
+          git init "$RUNNER_TEMP/silma-src"
+          git -C "$RUNNER_TEMP/silma-src" remote add origin https://github.com/SILMA-AI/silma-tts.git
+          git -C "$RUNNER_TEMP/silma-src" fetch --depth 1 origin 409fb713514bad72613993258012aecc3ae67785
+          git -C "$RUNNER_TEMP/silma-src" checkout --detach FETCH_HEAD
+          python -m pip install -c "$RUNNER_TEMP/silma-constraints.txt" "$RUNNER_TEMP/silma-src" onnxruntime cryptography
+      - name: Prepare protected reference
+        env:
+          REFERENCE_BUNDLE: ${{ secrets.MOSS_REFERENCE_BUNDLE }}
+        run: |
+          set -euo pipefail
+          umask 077
+          mkdir -p "$RUNNER_TEMP/silma-voice-test/plain" "$RUNNER_TEMP/silma-voice-test/encrypted" "$RUNNER_TEMP/silma-voice-test/tmp"
+          python - <<'PY'
+          import os,base64,pathlib
+          root=pathlib.Path(os.environ["RUNNER_TEMP"])/"silma-voice-test"
+          b=base64.b64decode(os.environ.get("REFERENCE_BUNDLE","").strip(),validate=True)
+          if len(b)<=32 or b[32:36]!=b"OggS":
+              raise SystemExit("Existing reference secret missing or invalid")
+          (root/"reference.opus").write_bytes(b[32:])
+          PY
+          ffmpeg -hide_banner -loglevel error -y -i "$RUNNER_TEMP/silma-voice-test/reference.opus" -ac 1 -ar 24000 -c:a pcm_s16le "$RUNNER_TEMP/silma-voice-test/reference.wav"
+      - name: Generate Arabic narration and dialogue
+        run: |
+          set -euo pipefail
+          umask 077
+          root="$RUNNER_TEMP/silma-voice-test"
+          export TMPDIR="$root/tmp"
+          # Reference transcription, library logs and exceptions are private.
+          if /usr/bin/time -v -o "$root/plain/timing.txt" python audio_studio/silma_benchmark.py >"$root/plain/private-inference.log" 2>&1; then
+            echo "SILMA generated and validated all three samples."
+          else
+            echo "::error::SILMA inference failed; encrypted diagnostics will be exported."
+            exit 1
+          fi
+      - name: Encrypt results and diagnostics
+        if: always()
+        env:
+          REFERENCE_BUNDLE: ${{ secrets.MOSS_REFERENCE_BUNDLE }}
+        run: |
+          set -euo pipefail
+          umask 077
+          python - <<'PY'
+          import pathlib,os,base64,io,zipfile
+          root=pathlib.Path(os.environ["RUNNER_TEMP"])/"silma-voice-test"
+          plain=root/"plain"
+          if not plain.exists() or not any(plain.iterdir()):
+              print("No private results to export.")
+              raise SystemExit(0)
+          from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+          key=base64.b64decode(os.environ["REFERENCE_BUNDLE"].strip(),validate=True)[:32]
+          archive=io.BytesIO()
+          with zipfile.ZipFile(archive,"w",zipfile.ZIP_DEFLATED) as z:
+              for p in sorted(plain.iterdir()):
+                  if p.is_file(): z.write(p,p.name)
+          nonce=os.urandom(12)
+          enc=AESGCM(key).encrypt(nonce,archive.getvalue(),b"audio-studio-silma-v1")
+          (root/"encrypted"/"silma-results.aesgcm").write_bytes(nonce+enc)
+          print("Encrypted output created; no plaintext voice files uploaded.")
+          PY
+      - name: Upload encrypted result only
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: audio-studio-02-silma-encrypted
+          path: ${{ runner.temp }}/silma-voice-test/encrypted/silma-results.aesgcm
+          retention-days: 3
+          if-no-files-found: warn
+      - name: Clean temporary reference
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/silma-voice-test"

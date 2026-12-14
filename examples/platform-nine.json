@@ -1,0 +1,63 @@
+{
+  "title": "Platform Nine — English production test",
+  "characters": {
+    "narrator": {
+      "name": "Narrator",
+      "language": "en",
+      "engine": "kokoro",
+      "voice": "af_heart",
+      "speed": 0.96
+    },
+    "mara": {
+      "name": "Mara",
+      "language": "en",
+      "engine": "kokoro",
+      "voice": "af_bella",
+      "speed": 1.02
+    },
+    "eli": {
+      "name": "Eli",
+      "language": "en",
+      "engine": "kokoro",
+      "voice": "am_michael",
+      "speed": 0.98
+    }
+  },
+  "lines": [
+    {
+      "id": "001",
+      "character": "narrator",
+      "text": "At midnight, a train arrived at a station that had been closed for fifty years.",
+      "pause_after": 0.55,
+      "delivery_note": "Mysterious opening"
+    },
+    {
+      "id": "002",
+      "character": "mara",
+      "text": "Eli, that train isn't on the schedule. Why are its lights still on?",
+      "pause_after": 0.35,
+      "delivery_note": "Concerned"
+    },
+    {
+      "id": "003",
+      "character": "eli",
+      "text": "Look at the clock. It stopped the moment the doors opened.",
+      "pause_after": 0.4,
+      "delivery_note": "Quiet urgency"
+    },
+    {
+      "id": "004",
+      "character": "mara",
+      "text": "Then whoever is on board has been waiting for us.",
+      "pause_after": 0.6,
+      "delivery_note": "Realization"
+    },
+    {
+      "id": "005",
+      "character": "narrator",
+      "text": "And for the first time in fifty years, someone stepped onto platform nine.",
+      "pause_after": 0.5,
+      "delivery_note": "Suspenseful close"
+    }
+  ]
+}
