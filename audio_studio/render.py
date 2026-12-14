@@ -11,7 +11,7 @@ from pathlib import Path
 
 RATE = 48000
 FPS = 30
-VERSION = "0.2.0"
+VERSION = "0.3.0"
 
 def read_scene(path):
     scene = json.loads(Path(path).read_text(encoding="utf-8"))
@@ -81,7 +81,7 @@ def render(scene, output, backend, ambience=None):
     cursor = 0
     for number, line in enumerate(scene["lines"], 1):
         cid = line["character"]
-        profile = scene["characters"][cid]
+        profile = dict(scene["characters"][cid], performance=line.get("performance", "neutral"))
         wav, sample_rate = backend.speak(line["text"], profile)
         wav = np.asarray(wav, dtype=np.float32).reshape(-1)
         if not len(wav) or not np.isfinite(wav).all() or float(np.max(np.abs(wav))) < 1e-5:
@@ -98,7 +98,7 @@ def render(scene, output, backend, ambience=None):
         timeline.append({"id":line["id"], "character":cid, "voice":profile["voice"],
                          "engine":"kokoro", "start_seconds":start, "end_seconds":end,
                          "duration_seconds":len(wav)/RATE, "text":line["text"],
-                         "audio":rel, "delivery_note":line.get("delivery_note","")})
+                         "audio":rel, "performance":profile["performance"], "delivery_note":line.get("delivery_note","")})
         subtitles.append(f"{number}\n{srt_time(start)} --> {srt_time(end)}\n{profile.get('name',cid)}: {line['text']}")
         # RMS-driven mouth opening at 30 fps. This is not phoneme/viseme alignment.
         frame_size = RATE // FPS

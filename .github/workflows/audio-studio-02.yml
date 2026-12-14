@@ -3,7 +3,7 @@ on:
   workflow_dispatch:
   push:
     branches: [main]
-    paths: ['.github/workflows/audio-studio-02.yml', 'audio_studio/**', 'examples/platform-nine.json']
+    paths: ['examples/platform-nine.json']
 permissions:
   contents: read
 concurrency:
@@ -83,6 +83,7 @@ jobs:
           if-no-files-found: error
           retention-days: 3
   silma-arabic-research:
+    if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
     timeout-minutes: 35
     steps:

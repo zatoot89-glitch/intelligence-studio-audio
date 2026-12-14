@@ -1,0 +1,116 @@
+name: Audio Studio 0.3 - Emotion Director and cinematic sound
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/audio-studio-03.yml'
+      - 'audio_studio/director.py'
+      - 'audio_studio/sound_design.py'
+      - 'audio_studio/benchmark_03.py'
+      - 'audio_studio/render.py'
+      - 'examples/platform-nine-03.json'
+      - 'examples/platform-nine-sound.json'
+permissions:
+  contents: read
+concurrency:
+  group: audio-studio-03
+  cancel-in-progress: false
+jobs:
+  english-audio-benchmark:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      OMP_NUM_THREADS: '4'
+      MKL_NUM_THREADS: '4'
+      HF_HUB_DISABLE_TELEMETRY: '1'
+      PYTHONUNBUFFERED: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.12'
+      - name: Install approved Kokoro CPU stack
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y espeak-ng libsndfile1 ffmpeg time
+          python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install kokoro==0.9.4 soundfile scipy
+      - name: Validate source and performance controls
+        run: |
+          python -m compileall -q audio_studio
+          PYTHONPATH=audio_studio python - <<'PY'
+          import numpy as np
+          from director import DirectedBackend,PROFILES,TAKES
+          class TestBackend:
+              def __init__(self): self.calls=[]
+              def speak(self,text,profile):
+                  self.calls.append((text,profile))
+                  t=np.arange(12000)/24000
+                  return (0.2*np.sin(2*np.pi*220*t)).astype(np.float32),24000
+          b=TestBackend()
+          d=DirectedBackend(b)
+          assert len(PROFILES)==7
+          wav,sr=d.speak(TAKES["sad"],{"voice":"af_bella","speed":1,"performance":"sad"})
+          assert len(b.calls)==2 and sr==24000
+          assert all(x[1]["voice"]=="af_bella" and x[1]["speed"]==0.85 for x in b.calls)
+          assert np.isfinite(wav).all() and len(wav)>24000
+          try:
+              d.speak("test",{"voice":"af_bella","performance":"invalid"})
+          except ValueError:
+              pass
+          else:
+              raise AssertionError("Unknown performance must be rejected")
+          print("Performance controls passed deterministic unit checks.")
+          PY
+      - name: Render seven takes and cinematic A/B scene
+        run: |
+          mkdir -p audio-output
+          /usr/bin/time -v -o audio-output/timing.txt python audio_studio/benchmark_03.py audio-output
+          python -m pip freeze > audio-output/packages.txt
+      - name: Verify audio, dialogue timeline, and stem reconstruction
+        run: |
+          python - <<'PY'
+          import json,pathlib,numpy as np,soundfile as sf
+          root=pathlib.Path("audio-output")
+          report=json.loads((root/"report.json").read_text())
+          assert report["voice"]=="af_bella" and len(report["takes"])==7
+          reference=[]
+          for name,meta in report["takes"].items():
+              x,sr=sf.read(root/"emotions"/(name+".wav"))
+              assert sr==24000 and x.ndim==1 and np.isfinite(x).all()
+              assert len(x)>0 and np.max(np.abs(x))>1e-5
+              assert abs(len(x)/sr-meta["duration_seconds"])<=1/sr
+              reference.append(x)
+          assert all(not np.array_equal(reference[0],other) for other in reference[1:])
+          scene=root/"scene"
+          a,sr=sf.read(scene/"scene-A-dry.wav")
+          b,sr2=sf.read(scene/"scene-B-enhanced.wav")
+          assert sr==sr2==48000 and a.shape==b.shape and a.ndim==2 and a.shape[1]==2
+          assert np.isfinite(b).all() and not np.array_equal(a,b)
+          assert np.max(np.abs(b))<=0.892 and np.max(np.abs(a))<=0.892
+          parts=[sf.read(scene/(name+".wav"))[0] for name in ["dialogue-stem","ambience-stem","foley-stem"]]
+          assert all(x.shape==b.shape and np.max(np.abs(x))>1e-6 for x in parts)
+          assert np.max(np.abs(sum(parts)-b))<=4/32768
+          assert len(report["scene"]["events"])==7
+          m=json.loads((scene/"timeline.json").read_text())
+          assert len(m["lines"])==5
+          assert len(set(x["character"] for x in m["lines"]))==3
+          assert [x["voice"] for x in m["lines"] if x["character"]=="mara"]==["af_bella","af_bella"]
+          assert abs(m["duration_seconds"]-len(b)/sr)<=1/sr
+          assert len(json.loads((scene/"mouth-cues.json").read_text())["tracks"])==5
+          print("PASS: seven distinct takes, equal-length stereo A/B, three reconstructible stems, seven events, consistent voices, timeline and mouth cues.")
+          PY
+          for file in audio-output/emotions/*.wav audio-output/scene/scene-*.wav; do
+            ffmpeg -v error -xerror -i "$file" -f null -
+            ffmpeg -hide_banner -loglevel error -y -i "$file" -c:a libmp3lame -b:a 160k "${file%.wav}.mp3"
+          done
+      - name: Upload benchmark outputs
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: audio-studio-03-benchmark
+          path: audio-output/
+          retention-days: 3
+          if-no-files-found: error
